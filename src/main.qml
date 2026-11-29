@@ -1197,13 +1197,13 @@ ApplicationWindow {
 
     Timer {
         id: popupLicenseAutoClose
-        interval: 120000; running: rootItem.licensePopupVisible; repeat: false
+        interval: 120000; running: false; repeat: false
         onTriggered: popupLicense.close();
     }
 
     UiInfoPopup {
         id: popupLicense
-         enabled: rootItem.licensePopupVisible
+         enabled: false
          onEnabledChanged: { if(rootItem.licensePopupVisible) popupLicense.open() }
          onClosed: { Qt.openUrlExternally("https://www.patreon.com/bePatron?u=45290147"); Qt.callLater(Qt.quit); }
         classicWidth: 580

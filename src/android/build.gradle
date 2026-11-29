@@ -183,7 +183,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "org.cagnulen.qdomyoszwift"
+        applicationId = "org.cagnulen.qdomyoszwift.nolimit"
         resConfig "en"
         minSdk 21
         targetSdk 37
