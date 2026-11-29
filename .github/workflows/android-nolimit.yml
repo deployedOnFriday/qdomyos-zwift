@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: 'false'
 
@@ -58,7 +58,7 @@ jobs:
           rm -rf /tmp/qt-page16.zip /tmp/qt-page16
 
       - name: Install Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -116,13 +116,56 @@ jobs:
           echo "--- 替换后的条件 ---"
           grep -n "defined(Q_OS_MAC) && !defined(Q_OS_IOS)" src/homeform.cpp src/homeform.h
 
-      # 给这个包一个看得见的标识，方便确认手机上跑的到底是哪一个
-      - name: Mark build identity
+      # 1) 把包名换成独立 id：这样能和商店版（QZ Fitness / org.cagnulen.qdomyoszwift）共存，
+      #    不会被 Play 覆盖、也不会再出现"装了两遍其实是同一个"的混乱。
+      # 2) support 的 FileProvider authority 是写死的，不改会与商店版冲突导致装不上。
+      # 3) 图标名/版本号带上 NO-LIMIT 标识，一眼能认出来。
+      - name: Rebrand and isolate package id
         run: |
-          sed -i 's/android:label="QZ"/android:label="QZ-NOLIMIT"/' src/android/AndroidManifest.xml
-          sed -i 's/android:versionName="\([0-9.]*\)"/android:versionName="\1-nolimit"/' src/android/AndroidManifest.xml
-          echo "--- manifest 标识 ---"
-          grep -o 'android:versionName="[^"]*"\|android:label="[^"]*"' src/android/AndroidManifest.xml
+          sed -i 's|applicationId = "org.cagnulen.qdomyoszwift"|applicationId = "org.cagnulen.qdomyoszwift.nolimit"|' src/android/build.gradle
+          sed -i 's|android:authorities="org.cagnulen.qdomyoszwift.support"|android:authorities="org.cagnulen.qdomyoszwift.nolimit.support"|' src/android/AndroidManifest.xml
+          sed -i 's|android:label="qdomyos-zwift"|android:label="QZ-NOLIMIT"|' src/android/AndroidManifest.xml
+          sed -i 's|android:label="QZ"|android:label="QZ-NOLIMIT"|' src/android/AndroidManifest.xml
+          sed -i 's|android:versionName="\([0-9.]*\)"|android:versionName="\1-nolimit"|' src/android/AndroidManifest.xml
+
+          echo "--- applicationId ---"
+          grep -n 'applicationId' src/android/build.gradle
+          echo "--- manifest 标识与 authority ---"
+          grep -o 'android:versionName="[^"]*"\|android:label="[^"]*"\|android:authorities="[^"]*"' src/android/AndroidManifest.xml
+
+          grep -q 'applicationId = "org.cagnulen.qdomyoszwift.nolimit"' src/android/build.gradle || { echo "::error::包名没改成功"; exit 1; }
+          grep -q 'authorities="org.cagnulen.qdomyoszwift.nolimit.support"' src/android/AndroidManifest.xml || { echo "::error::FileProvider authority 没改成功"; exit 1; }
+          grep -q 'android:label="QZ-NOLIMIT"' src/android/AndroidManifest.xml || { echo "::error::图标名没改成功"; exit 1; }
+
+      # UI 层再上一道锁：就算二进制里奇迹般还留着校验代码，这个弹窗也不可能弹出来
+      - name: Neutralize trial popup in QML
+        run: |
+          echo "--- 改之前 ---"
+          grep -n 'rootItem.licensePopupVisible' src/main.qml || true
+          sed -i 's|enabled: rootItem.licensePopupVisible|enabled: false|' src/main.qml
+          sed -i 's|running: rootItem.licensePopupVisible|running: false|' src/main.qml
+          echo "--- 改之后 ---"
+          grep -n 'popupLicense\|rootItem.licensePopupVisible' src/main.qml || true
+          if grep -q 'enabled: rootItem.licensePopupVisible\|running: rootItem.licensePopupVisible' src/main.qml; then
+            echo "::error::QML 里的试用弹窗没被禁用"
+            exit 1
+          fi
+
+      # 真正决定 ABI 的是 defaults.pri 第 18 行：
+      #   ANDROID_ABIS = armeabi-v7a arm64-v8a x86 x86_64
+      # qmake 命令行里的 ANDROID_ABIS= 在读取 .pro 之前生效，会被这一行覆盖，
+      # 所以必须在文件里改，否则照样编 4 个架构（约 550MB）。
+      - name: Pin ANDROID_ABIS to arm64-v8a
+        run: |
+          echo "--- 改之前 ---"
+          grep -n '^ANDROID_ABIS' defaults.pri
+          sed -i 's|^ANDROID_ABIS *=.*|ANDROID_ABIS = arm64-v8a|' defaults.pri
+          echo "--- 改之后 ---"
+          grep -n '^ANDROID_ABIS' defaults.pri
+          if ! grep -qx 'ANDROID_ABIS = arm64-v8a' defaults.pri; then
+            echo "::error::defaults.pri 里的 ANDROID_ABIS 没改成功"
+            exit 1
+          fi
 
       - name: Build qthttpserver for Android
         run: |
@@ -138,7 +181,12 @@ jobs:
           make qmake_all
           make -j4 -C src -f Makefile.qdomyos-zwift "arm64-v8a-all"
           make -j4 && make INSTALL_ROOT=${{ github.workspace }}/output/android/ install
-          cat src/android-qdomyos-zwift-deployment-settings.json
+          echo "--- 部署配置里的架构（应该只有 arm64-v8a）---"
+          grep -o '"arm[^"]*"' src/android-qdomyos-zwift-deployment-settings.json | sort -u
+          if grep -q 'armeabi-v7a' src/android-qdomyos-zwift-deployment-settings.json; then
+            echo "::error::部署配置里仍有 armeabi-v7a，ABI 没砍掉"
+            exit 1
+          fi
 
       - name: Package APK
         run: |
@@ -169,18 +217,28 @@ jobs:
           ls -lh "$APK"
           echo "--- APK 内的 ABI ---"
           unzip -l "$APK" | grep -o 'lib/[^/]*/' | sort -u
-          echo "--- 提取 so 并检查授权字符串 ---"
+          ABI_COUNT=$(unzip -l "$APK" | grep -o 'lib/[^/]*/' | sort -u | wc -l)
+          echo "ABI_COUNT=$ABI_COUNT （应为 1）"
+          if [ "$ABI_COUNT" != "1" ]; then
+            echo "::error::APK 里有 $ABI_COUNT 个 ABI，说明 defaults.pri 的修改没生效"
+            exit 1
+          fi
+          echo "--- 提取 so ---"
           rm -rf /tmp/apkcheck && mkdir -p /tmp/apkcheck
           unzip -o -q "$APK" 'lib/*/*.so' -d /tmp/apkcheck
           find /tmp/apkcheck -name '*.so' -exec ls -lh {} \;
-          COUNT=$(find /tmp/apkcheck -name '*.so' -exec strings {} + | grep -c 'robertoviola' || true)
-          echo "RESULT: robertoviola=$COUNT （0 = 二进制里没有联网授权代码）"
-          if [ "$COUNT" != "0" ]; then
+          echo "--- 检查授权校验代码（只认带端口号的那条 URL）---"
+          # robertoviola.cloud 在 main.cpp 和 q_main.qml 里也有，不能用；:4010 才是联网校验独有
+          # QStringLiteral 是 UTF-16，所以用 strings -el
+          HITS=$(find /tmp/apkcheck -name '*.so' -exec strings -el {} + | grep -c 'robertoviola.cloud:4010' || true)
+          echo "RESULT: license_url=$HITS （0 = 二进制里没有联网授权代码）"
+          if [ "$HITS" != "0" ]; then
             echo "::warning::授权校验代码仍在二进制里，说明 LICENSE 宏被定义了"
           fi
           echo "--- 图标名 ---"
           unzip -p "$APK" AndroidManifest.xml > /tmp/m.bin 2>/dev/null || true
-          echo "（manifest 为二进制 AXML，仅做存在性确认）"; ls -l /tmp/m.bin || true
+          echo "--- APK 里的包名（应为 org.cagnulen.qdomyoszwift.nolimit）---"
+          strings -el /tmp/m.bin | grep -o 'org\.cagnulen\.qdomyoszwift[.a-zA-Z0-9_-]*' | sort -u | head
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
