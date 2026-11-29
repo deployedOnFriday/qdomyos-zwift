@@ -201,7 +201,16 @@ jobs:
           cd src
           mkdir -p ${{ github.workspace }}/output/android
           rsync -a --exclude build --exclude .gradle android/ ${{ github.workspace }}/output/android/
-          androiddeployqt --input android-qdomyos-zwift-deployment-settings.json --output ${{ github.workspace }}/output/android/ --android-platform android-37.0 --gradle --aux-mode
+          # src/android/libs 里预置了 4 个架构的原生库（antplus / usb-serial / zap 的 .so），
+          # 而 build.gradle 里是 jniLibs.srcDirs = ['libs']，gradle 会把这些目录原样打进 APK。
+          # 所以就算 qmake 只编了 arm64-v8a，APK 里照样有 lib/armeabi-v7a、lib/x86、lib/x86_64。
+          # 只留 arm64-v8a，其余目录整目录删掉再打包。
+          for abi in armeabi-v7a x86 x86_64; do
+            rm -rf "${{ github.workspace }}/output/android/libs/$abi"
+          done
+          echo "--- 打包前 libs 下的 ABI（应只有 arm64-v8a）---"
+          ls -1 ${{ github.workspace }}/output/android/libs
+          androiddeployqt --input android-qdomyos-zwift-deployment-settings.json --output ${{ github.workspace }}/output/android/ --android-platform android-37.0 --gradle --aux-mode --abi arm64-v8a
           export GRADLE_USER_HOME="${{ github.workspace }}/.gradle-android"
           export GRADLE_OPTS="-Dgradle.user.home=$GRADLE_USER_HOME"
           export GRADLE_DIST_DIR="${{ github.workspace }}/gradle-9.3.1"
@@ -228,7 +237,7 @@ jobs:
           ABI_COUNT=$(unzip -l "$APK" | grep -o 'lib/[^/]*/' | sort -u | wc -l)
           echo "ABI_COUNT=$ABI_COUNT （应为 1）"
           if [ "$ABI_COUNT" != "1" ]; then
-            echo "::error::APK 里有 $ABI_COUNT 个 ABI，说明 defaults.pri 的修改没生效"
+            echo "::error::APK 里有 $ABI_COUNT 个 ABI：检查 Package APK 步骤里 rm -rf output/android/libs/<abi> 是否被跳过，以及 androiddeployqt 是否带上了 --abi arm64-v8a"
             exit 1
           fi
           echo "--- 提取 so ---"
