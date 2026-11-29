@@ -319,6 +319,8 @@ void keepbike::forceResistance(resistance_t requestResistance) {
 
         writeNewProtocolCommand(buildNewProtocolResistancePayload(requestResistance),
                                 QStringLiteral("new protocol resistance"));
+        lastFailedResistance = requestResistance;
+        resistanceRetryCount = 0;
         return;
     }
 
@@ -543,8 +545,26 @@ void keepbike::characteristicChanged(const QLowEnergyCharacteristic &characteris
 }
 
 bool keepbike::handleNewProtocolFrame(const QByteArray &newValue) {
+    // 0x81 means "received, but not executed" on this bike. When a resistance command
+    // is rejected that way, resend it - every resend carries a fresh 0x0c..0x0f value,
+    // which is what the bike actually reacts to.
+    if (newValue.length() > 20 && static_cast<uint8_t>(newValue.at(11)) == 0x81 &&
+        lastFailedResistance != -1 && resistanceRetryCount < 3) {
+        const QByteArray body = newValue.mid(6, toUInt16LE(newValue, 4));
+        if (body.contains(QByteArray::fromHex("b53130362f36"))) {
+            ++resistanceRetryCount;
+            qDebug() << QStringLiteral("Keep Bike resistance rejected (0x81), retry ") +
+                            QString::number(lastFailedResistance) + QStringLiteral(" #") +
+                            QString::number(resistanceRetryCount);
+            writeNewProtocolCommand(buildNewProtocolResistancePayload(lastFailedResistance),
+                                    QStringLiteral("new protocol resistance retry"));
+            return true;
+        }
+    }
+
     const resistance_t resistance = parseNewProtocolResistanceFrame(newValue);
     if (resistance != -1) {
+        resistanceRetryCount = 0;
         lastPacket = newValue;
         Resistance = resistance;
         emit resistanceRead(Resistance.value());
@@ -679,6 +699,20 @@ void keepbike::btinit() {
 }
 
 void keepbike::writeNewProtocolCommand(const QByteArray &payload, const QString &info, bool wait_for_response) {
+    // The official Keep app puts a value in bytes 0x0c..0x0f that changes on every
+    // single frame. Measured on a Keep C1 Mini: as long as this value is repeated,
+    // the bike answers every "execute" frame with 0x81 (received but NOT executed)
+    // while still serving the read-only polls; the moment the value advances, the
+    // very same payload is answered with 0x45 and actually applied. Upstream QZ kept
+    // it constant for the whole session, which is why the resistance never moved.
+    // Step pattern follows the official trace: low word +0x100 per frame, high word
+    // +1 per second.
+    ++newProtocolFrameIndex;
+    const quint32 seconds =
+        static_cast<quint32>(newProtocolStart.msecsTo(QDateTime::currentDateTime()) / 1000);
+    newProtocolSession =
+        ((0x0700u + seconds) << 16) | ((0xa016u + newProtocolFrameIndex * 0x100u) & 0xffffu);
+
     QByteArray frame = buildNewProtocolFrame(newProtocolSequence, newProtocolSession, payload);
     newProtocolSequence += 0x0100;
     writeCharacteristic(reinterpret_cast<uint8_t *>(frame.data()), frame.length(), info, false, wait_for_response);
@@ -687,6 +721,8 @@ void keepbike::writeNewProtocolCommand(const QByteArray &payload, const QString 
 void keepbike::btinitNewProtocol() {
     newProtocolSession = static_cast<quint32>(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
     newProtocolSequence = 0x00a0;
+    newProtocolFrameIndex = 0;
+    newProtocolStart = QDateTime::currentDateTime();
 
     // Full initialization sequence captured from the official Keep app on a Keep C1
     // Mini (device id CCS1XW...). The bike keeps its control channel read-only until
