@@ -91,6 +91,7 @@ class keepbike : public bike {
     uint8_t counterPoll = 1;
     uint16_t newProtocolSequence = 0x00a0;
     quint32 newProtocolSession = 0;
+    quint16 newProtocolSessionCounter = 0x077a;
     quint32 newProtocolFrameIndex = 0;
     QDateTime newProtocolStart = QDateTime::currentDateTime();
     resistance_t lastFailedResistance = -1;

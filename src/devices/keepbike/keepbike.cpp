@@ -700,19 +700,34 @@ void keepbike::btinit() {
 }
 
 void keepbike::writeNewProtocolCommand(const QByteArray &payload, const QString &info, bool wait_for_response) {
-    // The official Keep app puts a value in bytes 0x0c..0x0f that changes on every
-    // single frame. Measured on a Keep C1 Mini: as long as this value is repeated,
-    // the bike answers every "execute" frame with 0x81 (received but NOT executed)
-    // while still serving the read-only polls; the moment the value advances, the
-    // very same payload is answered with 0x45 and actually applied. Upstream QZ kept
-    // it constant for the whole session, which is why the resistance never moved.
-    // Step pattern follows the official trace: low word +0x100 per frame, high word
-    // +1 per second.
+    // The four bytes at 0x0c..0x0f are three counters, not one nonce. Reversed from
+    // an HCI capture of the official Keep app on a Keep C1 Mini and checked frame by
+    // frame: all 24 start-up frames reproduce byte for byte.
+    //   0x0c       constant 0x16
+    //   0x0d       0x88 + frame index, +1 on every frame written
+    //   0x0e/0x0f  authenticated session counter, 0x077a + n, where n only grows on
+    //              frames using the "b5"/"b6" envelope; the legacy "04 61 00 55"
+    //              envelope keeps 0x0065 and does not advance it, and the two v1
+    //              start-up frames use 0x0000 / 0x000b
+    // Verified on the bike with a direct BLE bench: with these three counters in
+    // step every 106/6 write is answered 0x45/0x04 and the resistance really moves
+    // (levels 10/15/18/5/12 all read back through the following 106/7 poll). With
+    // any of them out of step the bike drops the frame without a single byte of
+    // reply, which is the "the +/- tiles do nothing" symptom from issue #5872.
+    const quint16 frameIndex = static_cast<quint16>(newProtocolFrameIndex);
+    quint16 sessionLow;
+    if (payload.startsWith(QByteArray::fromHex("04610055"))) {
+        sessionLow = 0x0065;
+    } else if (payload.length() > 1 && static_cast<quint8>(payload.at(0)) == 0x01 &&
+               static_cast<quint8>(payload.at(1)) == 0xb3) {
+        sessionLow = (frameIndex == 0) ? 0x0000 : 0x000b;
+    } else {
+        sessionLow = newProtocolSessionCounter++;
+    }
+
+    newProtocolSession = (static_cast<quint32>(sessionLow) << 16) |
+                         (static_cast<quint32>((0x88 + frameIndex) & 0xff) << 8) | 0x16u;
     ++newProtocolFrameIndex;
-    const quint32 seconds =
-        static_cast<quint32>(newProtocolStart.msecsTo(QDateTime::currentDateTime()) / 1000);
-    newProtocolSession =
-        ((0x0700u + seconds) << 16) | ((0xa016u + newProtocolFrameIndex * 0x100u) & 0xffffu);
 
     QByteArray frame = buildNewProtocolFrame(newProtocolSequence, newProtocolSession, payload);
     newProtocolSequence += 0x0100;
@@ -720,7 +735,7 @@ void keepbike::writeNewProtocolCommand(const QByteArray &payload, const QString 
 }
 
 void keepbike::btinitNewProtocol() {
-    newProtocolSession = static_cast<quint32>(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
+    newProtocolSessionCounter = 0x077a;
     newProtocolSequence = 0x00a0;
     newProtocolFrameIndex = 0;
     newProtocolStart = QDateTime::currentDateTime();
