@@ -59,7 +59,10 @@ class keepbike : public bike {
     bool connected() override;
 
   private:
-    const resistance_t max_resistance = 36;
+    // Keep C1 Mini exposes 18 physical resistance levels (confirmed by the official
+    // app: it never sends a level above 18). The old value of 36 made the upper half
+    // of QZ's slider unreachable for this bike.
+    const resistance_t max_resistance = 18;
     double bikeResistanceToPeloton(double resistance);
     double GetDistanceFromPacket(const QByteArray &packet);
     double GetSpeedFromPacket(const QByteArray &packet);

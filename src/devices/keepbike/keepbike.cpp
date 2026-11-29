@@ -45,10 +45,24 @@ void appendVarint(QByteArray &packet, quint32 value) {
 }
 
 uint8_t newProtocolMessageType(const QByteArray &payload) {
-    if (payload.startsWith(QByteArray::fromHex("02b53130362f34"))) {
-        return 0x03;
+    if (payload.isEmpty()) {
+        return 0x01;
     }
-    return 0x01;
+
+    // The frame type is encoded in the first byte of the payload, as observed on
+    // the official Keep app talking to a Keep C1 Mini:
+    //   0x01 -> 0x01 (plain query, no ack expected)
+    //   0x02 -> 0x03 (command that the bike must execute and ack, e.g. 106/6 resistance)
+    //   0x03 -> 0x04 (config write, e.g. 106/8)
+    //   0x04 -> 0x01 (legacy envelope, e.g. device id / auth)
+    switch (static_cast<uint8_t>(payload.at(0))) {
+    case 0x02:
+        return 0x03;
+    case 0x03:
+        return 0x04;
+    default:
+        return 0x01;
+    }
 }
 }
 
@@ -109,9 +123,15 @@ QByteArray keepbike::buildNewProtocolFrame(uint16_t sequence, quint32 session, c
 }
 
 QByteArray keepbike::buildNewProtocolResistancePayload(resistance_t resistance) {
-    QByteArray payload = QByteArray::fromHex("01b53130362f37ff");
-    appendVarint(payload, 0x20);
-    appendVarint(payload, resistance * 1000);
+    // Captured from the official Keep app on a Keep C1 Mini: the bike expects
+    //   02 b5 "106/6" ff 08 <level>
+    // where 0x08 is protobuf field 1 (target level, 0..max) and the leading 0x02
+    // tells buildNewProtocolFrame to use frame type 0x03 (command requiring an ack).
+    // The old payload (106/7 + field 0x20 + level*1000) was acknowledged by the
+    // bike but never executed, which is why the resistance tile stayed pinned.
+    QByteArray payload = QByteArray::fromHex("02b53130362f36ff");
+    appendVarint(payload, 0x08);
+    appendVarint(payload, resistance);
     return payload;
 }
 
@@ -190,17 +210,18 @@ resistance_t keepbike::parseNewProtocolResistanceFrame(const QByteArray &packet)
     }
 
     const QByteArray payload = body.mid(12);
-    const QByteArray readPrefix = QByteArray::fromHex("01b53130362f34ff");
-    const QByteArray notifyPrefix = QByteArray::fromHex("04b53130362f34ff");
-    const QByteArray writePrefix = QByteArray::fromHex("02b53130362f34ff");
+    // The bike answers both the 106/4 status query and the 106/6 resistance command
+    // with the same protobuf layout (field 1 = current level). The first byte of the
+    // payload is the envelope type (0x01 query / 0x02 command / 0x04 notify), so the
+    // prefix has to be matched starting from index 1.
+    const QByteArray res34 = QByteArray::fromHex("b53130362f34ff");
+    const QByteArray res36 = QByteArray::fromHex("b53130362f36ff");
 
     QByteArray protobuf;
-    if (payload.startsWith(readPrefix)) {
-        protobuf = payload.mid(readPrefix.length());
-    } else if (payload.startsWith(notifyPrefix)) {
-        protobuf = payload.mid(notifyPrefix.length());
-    } else if (payload.startsWith(writePrefix)) {
-        protobuf = payload.mid(writePrefix.length());
+    if (payload.length() > 7 && payload.mid(1).startsWith(res34)) {
+        protobuf = payload.mid(1 + res34.length());
+    } else if (payload.length() > 7 && payload.mid(1).startsWith(res36)) {
+        protobuf = payload.mid(1 + res36.length());
     } else {
         return -1;
     }
@@ -667,13 +688,39 @@ void keepbike::btinitNewProtocol() {
     newProtocolSession = static_cast<quint32>(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
     newProtocolSequence = 0x00a0;
 
+    // Full initialization sequence captured from the official Keep app on a Keep C1
+    // Mini (device id CCS1XW...). The bike keeps its control channel read-only until
+    // this handshake is done: with only 1/1 + 106/3 + 106/6 every resistance write was
+    // acknowledged at HCI level but silently ignored by the bike (issue #5872).
+    // The unknown-but-required steps are 106/13, 106/21, 106/4, 106/8 and 106/12.
     writeNewProtocolCommand(QByteArray::fromHex("01b3312f31ff6134633664323438353566623930376300"),
                             QStringLiteral("new protocol device id"));
-    writeNewProtocolCommand(QByteArray::fromHex(
-                                "046100553130362f33ff0a18353966393532633231636633643130393064366138376333121066643265353031653665356464363230"),
+    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f36"),
+                            QStringLiteral("new protocol query level"));
+    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f33ff0a1836623061353835366663363164383030303"
+                                                "1356263326237121061393764326635653762373562643061"),
                             QStringLiteral("new protocol auth"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f36"), QStringLiteral("new protocol mode"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3133"), QStringLiteral("new protocol 106/13"));
+    writeNewProtocolCommand(QByteArray::fromHex("02b63130362f3231ff0a0431323030"),
+                            QStringLiteral("new protocol 106/21 1200"));
+    writeNewProtocolCommand(QByteArray::fromHex("02b63130362f3231ff0a0433363030"),
+                            QStringLiteral("new protocol 106/21 3600"));
     writeNewProtocolCommand(QByteArray::fromHex("046100553130362f34"), QStringLiteral("new protocol status"));
+    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f34"), QStringLiteral("new protocol status"));
+    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f36"), QStringLiteral("new protocol mode"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f34"), QStringLiteral("new protocol 106/4"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f31"), QStringLiteral("new protocol 106/1"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f31"), QStringLiteral("new protocol 106/1"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f34"), QStringLiteral("new protocol 106/4"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3132"), QStringLiteral("new protocol 106/12"));
+    writeNewProtocolCommand(QByteArray::fromHex("03b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
+    writeNewProtocolCommand(QByteArray::fromHex("02b53130362f34ff0802"),
+                            QStringLiteral("new protocol 106/4 range"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f38ff08021801"),
+                            QStringLiteral("new protocol 106/8 gain"));
+    writeNewProtocolCommand(QByteArray::fromHex("03b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
+    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3132"), QStringLiteral("new protocol 106/12"));
 
     initDone = true;
 }
