@@ -174,17 +174,25 @@ jobs:
           make -j8
           make install
 
+      # 注意：单 ABI 时不要用 "make -f Makefile.qdomyos-zwift arm64-v8a-all"。
+      # 那个 <abi>-all 聚合目标只在 ANDROID_ABIS 有多个值时才由 qmake 生成；
+      # 单 ABI 模式下 Qt 走 android.prf 的 single_android_abi 分支，TARGET 直接变成
+      # libqdomyos-zwift.so，标准 make 就是编译它。所以这里只跑 make。
       - name: Build QZ (arm64-v8a)
         run: |
           lrelease src/qdomyos-zwift.pri
           qmake -spec android-clang 'ANDROID_ABIS=arm64-v8a' 'ANDROID_NDK_ROOT=/usr/local/lib/android/sdk/ndk/21.1.6352462' 'CONFIG+=debug'
           make qmake_all
-          make -j4 -C src -f Makefile.qdomyos-zwift "arm64-v8a-all"
-          make -j4 && make INSTALL_ROOT=${{ github.workspace }}/output/android/ install
-          echo "--- 部署配置里的架构（应该只有 arm64-v8a）---"
-          grep -o '"arm[^"]*"' src/android-qdomyos-zwift-deployment-settings.json | sort -u
-          if grep -q 'armeabi-v7a' src/android-qdomyos-zwift-deployment-settings.json; then
-            echo "::error::部署配置里仍有 armeabi-v7a，ABI 没砍掉"
+          echo "--- 本次 qmake 认定的 ABI ---"
+          grep -o '"arm[^"]*"' src/android-qdomyos-zwift-deployment-settings.json | sort -u || true
+          make -j4 || { echo "根 Makefile 构建失败，退回直接编 src"; make -j4 -C src -f Makefile.qdomyos-zwift; }
+          echo "--- 产物 so ---"
+          find src -maxdepth 1 -name 'libqdomyos-zwift*.so' -print
+          make INSTALL_ROOT=${{ github.workspace }}/output/android/ install
+          echo "--- INSTALL_ROOT/libs 下的 ABI（应该只有 arm64-v8a）---"
+          ls -1 ${{ github.workspace }}/output/android/libs 2>/dev/null || echo "(没有 libs 目录)"
+          if [ -d ${{ github.workspace }}/output/android/libs/armeabi-v7a ]; then
+            echo "::error::armeabi-v7a 也被编译了，ABI 没砍掉"
             exit 1
           fi
 
