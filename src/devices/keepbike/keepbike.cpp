@@ -7,6 +7,7 @@
 #include <QSettings>
 #include <chrono>
 #include <math.h>
+#include <thread>
 
 #ifdef Q_OS_ANDROID
 #include "keepawakehelper.h"
