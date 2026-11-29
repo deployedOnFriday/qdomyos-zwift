@@ -724,39 +724,63 @@ void keepbike::btinitNewProtocol() {
     newProtocolFrameIndex = 0;
     newProtocolStart = QDateTime::currentDateTime();
 
-    // Full initialization sequence captured from the official Keep app on a Keep C1
-    // Mini (device id CCS1XW...). The bike keeps its control channel read-only until
-    // this handshake is done: with only 1/1 + 106/3 + 106/6 every resistance write was
-    // acknowledged at HCI level but silently ignored by the bike (issue #5872).
-    // The unknown-but-required steps are 106/13, 106/21, 106/4, 106/8 and 106/12.
-    writeNewProtocolCommand(QByteArray::fromHex("01b3312f31ff6134633664323438353566623930376300"),
+    // Start-up handshake of the official Keep app on a Keep C1 Mini, replayed
+    // byte for byte from an HCI capture of device Keep_CC_00102806.
+    //
+    // The bike acks commands on the control characteristic with type 0x45 no
+    // matter what, but it only *executes* a resistance change after this exact
+    // sequence has been sent. A shorter handshake (1/1 + 106/3 + 106/6, what
+    // upstream did) leaves the control channel read-only: every 106/6 write is
+    // answered with an empty 0x45/0x81 and the resistance never moves, which is
+    // why the +/- tiles looked dead in issue #5872.
+    //
+    // Three pieces were missing upstream and are required:
+    //   * 0/3 right after the device-id exchange
+    //   * the first 106/3 auth using the "02 b5" envelope with the weight and
+    //     serial fields (1d 00007842 / 20 d09fb0d806), the "04 61 00 55" one
+    //     alone is not enough
+    //   * the third 106/12, interleaved between the 106/8 range commands
+    writeNewProtocolCommand(QByteArray::fromHex("01b3312f31ff6134633664323438353562663930376300"),
                             QStringLiteral("new protocol device id"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f36"),
-                            QStringLiteral("new protocol query level"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f33ff0a1836623061353835366663363164383030303"
-                                                "1356263326237121061393764326635653762373562643061"),
-                            QStringLiteral("new protocol auth"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3133"), QStringLiteral("new protocol 106/13"));
-    writeNewProtocolCommand(QByteArray::fromHex("02b63130362f3231ff0a0431323030"),
-                            QStringLiteral("new protocol 106/21 1200"));
-    writeNewProtocolCommand(QByteArray::fromHex("02b63130362f3231ff0a0433363030"),
-                            QStringLiteral("new protocol 106/21 3600"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f34"), QStringLiteral("new protocol status"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f34"), QStringLiteral("new protocol status"));
-    writeNewProtocolCommand(QByteArray::fromHex("046100553130362f36"), QStringLiteral("new protocol mode"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f34"), QStringLiteral("new protocol 106/4"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f31"), QStringLiteral("new protocol 106/1"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f31"), QStringLiteral("new protocol 106/1"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f34"), QStringLiteral("new protocol 106/4"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3132"), QStringLiteral("new protocol 106/12"));
-    writeNewProtocolCommand(QByteArray::fromHex("03b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
-    writeNewProtocolCommand(QByteArray::fromHex("02b53130362f34ff0802"),
-                            QStringLiteral("new protocol 106/4 range"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b53130362f38ff08021801"),
-                            QStringLiteral("new protocol 106/8 gain"));
-    writeNewProtocolCommand(QByteArray::fromHex("03b53130362f38ff0802"), QStringLiteral("new protocol 106/8"));
-    writeNewProtocolCommand(QByteArray::fromHex("01b63130362f3132"), QStringLiteral("new protocol 106/12"));
+
+    struct
+    {
+        const char *hex;
+        const char *info;
+    } officialInit[] = {
+        {"01b3302f33", "new protocol 0/3"},
+        {"046100553130362f36", "new protocol 106/6 query"},
+        {"02b53130362f33ff0a18366230613538353666633631643830303031356263326237121061393764326635653762"
+         "3735626430611d0000784220d09fb0d806",
+         "new protocol 106/3 auth"},
+        {"01b63130362f3133", "new protocol 106/13"},
+        {"02b63130362f3231ff0a0431323030", "new protocol 106/21 1200"},
+        {"02b63130362f3231ff0a0433363030", "new protocol 106/21 3600"},
+        {"046100553130362f34", "new protocol 106/4"},
+        {"046100553130362f34", "new protocol 106/4"},
+        {"046100553130362f36", "new protocol 106/6"},
+        {"01b53130362f34", "new protocol 106/4"},
+        {"046100553130362f33ff0a18366230613538353666633631643830303031356263326237121061393764326635653762"
+         "373562643061",
+         "new protocol 106/3 auth short"},
+        {"01b53130362f31", "new protocol 106/1"},
+        {"01b53130362f31", "new protocol 106/1"},
+        {"01b53130362f34", "new protocol 106/4"},
+        {"01b63130362f3132", "new protocol 106/12"},
+        {"03b53130362f38ff0802", "new protocol 106/8"},
+        {"02b53130362f34ff0802", "new protocol 106/4 range"},
+        {"01b63130362f3132", "new protocol 106/12"},
+        {"01b53130362f38ff0802", "new protocol 106/8"},
+        {"01b53130362f38ff08021801", "new protocol 106/8 gain"},
+        {"03b53130362f38ff0802", "new protocol 106/8"},
+        {"01b63130362f3132", "new protocol 106/12"},
+        {"01b53130362f37", "new protocol 106/7"},
+    };
+
+    for (const auto &step : officialInit) {
+        writeNewProtocolCommand(QByteArray::fromHex(step.hex), QString::fromLatin1(step.info));
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    }
 
     initDone = true;
 }
